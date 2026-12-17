@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PermitNav" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">#1A4FA0</item>
+        <item name="colorAccent">#FFCC00</item>
+        <item name="android:windowBackground">#121417</item>
+        <item name="android:statusBarColor">#24272B</item>
+    </style>
+</resources>

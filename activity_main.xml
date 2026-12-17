@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="#121417">
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="16dp">
+
+        <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="PermitNav" android:textColor="#FFCC00" android:textSize="18sp" android:textStyle="bold" />
+
+        <!-- next maneuver: big distance + instruction -->
+        <TextView android:id="@+id/big" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:text="—" android:textColor="#FFFFFF"
+            android:textSize="64sp" android:textStyle="bold" />
+        <TextView android:id="@+id/next" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="Загрузи маршрут из «Пермит на карте»" android:textColor="#EEF0F2" android:textSize="24sp" />
+        <TextView android:id="@+id/info" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="6dp" android:textColor="#9AA2AB" android:textSize="16sp" />
+        <TextView android:id="@+id/said" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="6dp" android:textColor="#FFCC00" android:textSize="16sp" android:visibility="gone" />
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:orientation="horizontal">
+            <Button android:id="@+id/gps" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="56dp" android:text="Старт GPS" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_blue" android:layout_marginEnd="8dp" />
+            <Button android:id="@+id/stop" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="56dp" android:text="Стоп" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_dark" />
+        </LinearLayout>
+
+        <TextView android:id="@+id/mph" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:textColor="#EEF0F2" android:textSize="16sp" />
+        <SeekBar android:id="@+id/seek" android:layout_width="match_parent" android:layout_height="48dp"
+            android:max="10" android:progress="8" />
+        <Button android:id="@+id/sim" android:layout_width="match_parent" android:layout_height="52dp"
+            android:text="Симуляция поездки" android:textColor="#111111" android:background="@drawable/btn_yellow" />
+
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:text="Маршрут (JSON со страницы «Пермит на карте»)"
+            android:textColor="#9AA2AB" android:textSize="14sp" />
+        <EditText android:id="@+id/json" android:layout_width="match_parent" android:layout_height="120dp"
+            android:gravity="top" android:textColor="#EEF0F2" android:textSize="12sp"
+            android:background="#1C1F24" android:padding="8dp" android:inputType="textMultiLine" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:orientation="horizontal">
+            <Button android:id="@+id/paste" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="48dp" android:text="Вставить" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_dark" android:layout_marginEnd="8dp" />
+            <Button android:id="@+id/load" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="48dp" android:text="Загрузить" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_dark" />
+        </LinearLayout>
+
+        <TextView android:id="@+id/steps" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:textColor="#C9CDD2" android:textSize="15sp" android:lineSpacingExtra="4dp" />
+
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:textColor="#5B6168" android:textSize="12sp"
+            android:text="Прототип. Координаты манёвров примерные — всегда сверяйся с пермитом и знаками." />
+    </LinearLayout>
+</ScrollView>
