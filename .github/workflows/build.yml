@@ -1,0 +1,1014 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.sotfar.permitnav"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.sotfar.permitnav"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "0.1"
+    }
+
+    buildTypes {
+        release { isMinifyEnabled = false }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+}
+
+package com.sotfar.permitnav
+
+import android.Manifest
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.view.WindowManager
+import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var title: TextView
+    private lateinit var big: TextView
+    private lateinit var next: TextView
+    private lateinit var info: TextView
+    private lateinit var said: TextView
+    private lateinit var json: EditText
+    private lateinit var steps: TextView
+    private lateinit var mph: TextView
+    private lateinit var seek: SeekBar
+    private var pendingMode: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        title = findViewById(R.id.title); big = findViewById(R.id.big); next = findViewById(R.id.next)
+        info = findViewById(R.id.info); said = findViewById(R.id.said); json = findViewById(R.id.json)
+        steps = findViewById(R.id.steps); mph = findViewById(R.id.mph); seek = findViewById(R.id.seek)
+
+        val prefs = getSharedPreferences("route", MODE_PRIVATE)
+        prefs.getString("json", null)?.let { json.setText(it); loadRoute(it, quiet = true) }
+
+        findViewById<Button>(R.id.paste).setOnClickListener {
+            val cm = getSystemService(ClipboardManager::class.java)
+            val t = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+            if (t.isNullOrBlank()) toast("Буфер обмена пуст") else { json.setText(t); loadRoute(t) }
+        }
+        findViewById<Button>(R.id.load).setOnClickListener { loadRoute(json.text.toString()) }
+        findViewById<Button>(R.id.gps).setOnClickListener { start("gps") }
+        findViewById<Button>(R.id.sim).setOnClickListener { start("sim") }
+        findViewById<Button>(R.id.stop).setOnClickListener { stopService(Intent(this, NavService::class.java)); info.text = "Остановлено" }
+
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { mph.text = "Симуляция: ${simMph()} mph" }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        mph.text = "Симуляция: ${simMph()} mph"
+    }
+
+    private fun simMph() = 25 + seek.progress * 5   // 25..75
+
+    private fun loadRoute(text: String, quiet: Boolean = false) {
+        try {
+            val (t, list) = NavEngine.parse(text)
+            NavService.engine = NavEngine(list)
+            getSharedPreferences("route", MODE_PRIVATE).edit().putString("json", text).apply()
+            title.text = t.ifBlank { "Маршрут загружен" }
+            steps.text = list.mapIndexed { i, s -> "${i + 1}. ${s.road} — ${s.text}" }.joinToString("\n")
+            big.text = NavEngine.fmtDist(NavService.engine!!.totalM)
+            next.text = "Маршрут: ${list.size} манёвров"
+            if (!quiet) toast("Маршрут загружен")
+        } catch (e: Exception) {
+            if (!quiet) toast("Не получилось прочитать маршрут: ${e.message}")
+        }
+    }
+
+    private fun start(mode: String) {
+        if (NavService.engine == null) { toast("Сначала загрузи маршрут"); return }
+        val need = mutableListOf<String>()
+        // Android 14 needs location permission for a location-type foreground service, even in simulation
+        if (!granted(Manifest.permission.ACCESS_FINE_LOCATION)) need += Manifest.permission.ACCESS_FINE_LOCATION
+        if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) need += Manifest.permission.POST_NOTIFICATIONS
+        if (need.isNotEmpty()) { pendingMode = mode; requestPermissions(need.toTypedArray(), 1); return }
+        stopService(Intent(this, NavService::class.java))
+        NavService.engine = NavEngine(NavService.engine!!.steps)   // fresh run: reset position and spoken prompts
+        NavService.lastState = null; NavService.lastSaid = null
+        val i =Intent(this, NavService::class.java).putExtra(NavService.EXTRA_MODE, mode).putExtra(NavService.EXTRA_SIM_MPH, simMph())
+        ContextCompat.startForegroundService(this, i)
+        info.text = if (mode == "sim") "Симуляция ${simMph()} mph" else "Жду GPS…"
+    }
+
+    override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, r: IntArray) {
+        super.onRequestPermissionsResult(rc, p, r)
+        val m = pendingMode ?: return
+        pendingMode = null
+        if (!granted(Manifest.permission.ACCESS_FINE_LOCATION)) { toast("Без доступа к местоположению навигация не работает"); return }
+        start(m)
+    }
+
+    private fun granted(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    override fun onResume() {
+        super.onResume()
+        NavService.listener = { st, s -> show(st, s) }
+        NavService.lastState?.let { show(it, NavService.lastSaid) }
+    }
+
+    override fun onPause() { NavService.listener = null; super.onPause() }
+
+    private fun show(st: NavState, s: String?) {
+        val e = NavService.engine ?: return
+        if (st.finished) { big.text = "Финиш"; next.text = ""; return }
+        val step = e.steps[st.stepIndex]
+        big.text = NavEngine.fmtDist(st.distToNextM)
+        next.text = "${step.road}  ${step.text}"
+        val left = (st.totalM - st.alongM) / NavEngine.MI
+        info.text = "%.0f mph · осталось %.0f mi%s".format(st.speedMps / 0.44704, left, if (st.offRoute) " · ВНЕ МАРШРУТА" else "")
+        info.setTextColor(if (st.offRoute) 0xFFC8102E.toInt() else 0xFF9AA2AB.toInt())
+        if (s != null) { said.text = "🔊 $s"; said.visibility = View.VISIBLE }
+    }
+
+    private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+}
+
+package com.sotfar.permitnav
+
+import android.annotation.SuppressLint
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.speech.tts.TextToSpeech
+import androidx.core.app.NotificationCompat
+import java.util.Locale
+
+/**
+ * Foreground service: keeps GPS and voice running with the screen off.
+ * Mode "gps" uses real location; mode "sim" drives a fake truck along the route.
+ */
+class NavService : Service(), LocationListener, TextToSpeech.OnInitListener {
+
+    companion object {
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_SIM_MPH = "sim_mph"
+        private const val CH = "nav"
+        @Volatile var engine: NavEngine? = null
+        @Volatile var running = false
+        /** UI listener, called on the main thread. */
+        var listener: ((NavState, String?) -> Unit)? = null
+        var lastState: NavState? = null
+        var lastSaid: String? = null
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var lm: LocationManager? = null
+    private var simAlong = 0.0
+    private var simMps = 0.0
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        tts = TextToSpeech(this, this)
+    }
+
+    override fun onInit(status: Int) {
+        val t = tts ?: return
+        if (status == TextToSpeech.SUCCESS) {
+            val r = t.setLanguage(Locale("ru", "RU"))
+            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) t.setLanguage(Locale.US)
+            ttsReady = true
+            speak("Навигация по пермиту запущена.")
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (engine == null) { stopSelf(); return START_NOT_STICKY }
+        startInForeground()
+        running = true
+        when (intent?.getStringExtra(EXTRA_MODE)) {
+            "sim" -> {
+                simMps = (intent.getIntExtra(EXTRA_SIM_MPH, 65)) * 0.44704
+                simAlong = 0.0
+                main.post(simTick)
+            }
+            else -> startGps()
+        }
+        return START_STICKY
+    }
+
+    @SuppressLint("MissingPermission") // checked in MainActivity before starting
+    private fun startGps() {
+        lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        lm?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this, Looper.getMainLooper())
+    }
+
+    private val simTick = object : Runnable {
+        override fun run() {
+            val e = engine ?: return
+            val (la, lo) = e.pointAt(simAlong)
+            handleFix(la, lo, simMps)
+            simAlong += simMps
+            if (simAlong <= e.totalM + simMps) main.postDelayed(this, 1000L)
+        }
+    }
+
+    // Older Android (< 11) has no default bodies for these, so implement them.
+    @Deprecated("Deprecated in Java")
+    override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+    override fun onProviderEnabled(provider: String) {}
+    override fun onProviderDisabled(provider: String) { speak("GPS выключен.") }
+
+    // previous fix, to estimate speed when the GPS doesn't report it
+    private var prev: Location? = null
+
+    override fun onLocationChanged(loc: Location) {
+        var v = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+        prev?.let { p ->
+            if (!loc.hasSpeed()) {
+                val dt = (loc.time - p.time) / 1000.0
+                if (dt > 0) v = loc.distanceTo(p) / dt
+            }
+        }
+        prev = loc
+        handleFix(loc.latitude, loc.longitude, v)
+    }
+
+    private fun handleFix(lat: Double, lon: Double, v: Double) {
+        val e = engine ?: return
+        val (st, say) = e.update(lat, lon, v)
+        say.forEach { speak(it) }
+        val said = say.lastOrNull()
+        lastState = st
+        if (said != null) lastSaid = said
+        listener?.invoke(st, said)
+        updateNotification(st)
+        if (st.finished) main.postDelayed({ stopSelf() }, 8000L)
+    }
+
+    private fun speak(s: String) {
+        if (ttsReady) tts?.speak(s, TextToSpeech.QUEUE_ADD, null, s.hashCode().toString())
+    }
+
+    // ---- notification ----
+    private fun buildNotification(text: String): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel(CH, "Навигация", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Builder(this, CH)
+            .setSmallIcon(android.R.drawable.ic_menu_directions)
+            .setContentTitle("PermitNav")
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun startInForeground() {
+        val n = buildNotification("Ведение по маршруту пермита")
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+        else startForeground(1, n)
+    }
+
+    private fun updateNotification(st: NavState) {
+        val e = engine ?: return
+        val step = e.steps.getOrNull(st.stepIndex)
+        val text = if (st.finished) "Финиш" else "${NavEngine.fmtDist(st.distToNextM)} — ${step?.text ?: ""}"
+        getSystemService(NotificationManager::class.java).notify(1, buildNotification(text))
+    }
+
+    override fun onDestroy() {
+        running = false
+        main.removeCallbacksAndMessages(null)
+        lm?.removeUpdates(this)
+        tts?.stop(); tts?.shutdown()
+        super.onDestroy()
+    }
+}
+
+package com.sotfar.permitnav
+
+import org.json.JSONObject
+import kotlin.math.*
+
+/** One maneuver from the permit route. */
+data class Step(
+    val road: String,
+    val text: String,
+    val lat: Double,
+    val lon: Double,
+    val via: List<Pair<Double, Double>> = emptyList()
+)
+
+/** What the UI shows after every GPS fix. */
+data class NavState(
+    val stepIndex: Int,          // index of the next maneuver in steps
+    val distToNextM: Double,     // meters to the next maneuver along the route
+    val alongM: Double,          // meters traveled along the route
+    val totalM: Double,
+    val speedMps: Double,
+    val offRoute: Boolean,
+    val finished: Boolean
+)
+
+/** Route geometry + position matching + voice prompt decisions. No Android code here. */
+class NavEngine(val steps: List<Step>) {
+
+    private val lat = ArrayList<Double>()
+    private val lon = ArrayList<Double>()
+    private val cum: DoubleArray
+    val manAt: DoubleArray            // distance along the route of each maneuver
+    val totalM: Double
+
+    init {
+        require(steps.size >= 2) { "В маршруте меньше двух точек" }
+        val man = ArrayList<Int>()
+        for (s in steps) {
+            for (v in s.via) { lat += v.first; lon += v.second }
+            lat += s.lat; lon += s.lon
+            man += lat.size - 1
+        }
+        cum = DoubleArray(lat.size)
+        for (i in 1 until lat.size) cum[i] = cum[i - 1] + dist(lat[i - 1], lon[i - 1], lat[i], lon[i])
+        manAt = DoubleArray(man.size) { cum[man[it]] }
+        totalM = cum.last()
+    }
+
+    // ---- position matching ----
+    private var seg = 0
+    private var along = 0.0
+    private var offCount = 0
+    private var offRoute = false
+    private var offAnnounced = false
+
+    /** Point on the route at a given distance (used by simulation). */
+    fun pointAt(d: Double): Pair<Double, Double> {
+        val x = d.coerceIn(0.0, totalM)
+        var i = 0
+        while (i < cum.size - 2 && cum[i + 1] < x) i++
+        val len = cum[i + 1] - cum[i]
+        val t = if (len > 0) (x - cum[i]) / len else 0.0
+        return Pair(lat[i] + (lat[i + 1] - lat[i]) * t, lon[i] + (lon[i + 1] - lon[i]) * t)
+    }
+
+    /** Feed one GPS fix. Returns state plus any phrases to speak now. */
+    fun update(fLat: Double, fLon: Double, speedMps: Double): Pair<NavState, List<String>> {
+        // search a window around the last segment; full scan if lost
+        val from = if (offRoute) 0 else max(0, seg - 3)
+        val to = if (offRoute) cum.size - 2 else min(cum.size - 2, seg + 60)
+        var best = Double.MAX_VALUE; var bestSeg = seg; var bestAlong = along
+        for (i in from..to) {
+            val (d, t) = project(fLat, fLon, i)
+            val a = cum[i] + t * (cum[i + 1] - cum[i])
+            // small penalty for going backwards, so a parallel return road doesn't win
+            val score = d + if (a < along - 300) 500.0 else 0.0
+            if (score < best) { best = score; bestSeg = i; bestAlong = a }
+        }
+        val lateral = project(fLat, fLon, bestSeg).first
+        if (lateral > OFF_ROUTE_M) offCount++ else { offCount = 0; offRoute = false; offAnnounced = false }
+        if (offCount >= 5) offRoute = true
+        if (!offRoute) { seg = bestSeg; along = bestAlong }
+
+        val say = ArrayList<String>()
+        if (offRoute && !offAnnounced) { say += "Внимание. Вы ушли с маршрута пермита."; offAnnounced = true }
+
+        var k = 1
+        while (k < manAt.size && manAt[k] <= along + 5) k++
+        val finished = k >= manAt.size
+        val distNext = if (finished) 0.0 else manAt[k] - along
+
+        if (!offRoute) {
+            if (finished && !finishSaid) { say += "Финиш маршрута пермита."; finishSaid = true }
+            if (!finished) prompt(k, distNext, speedMps)?.let { say += it }
+        }
+        return Pair(NavState(k, distNext, along, totalM, speedMps, offRoute, finished), say)
+    }
+
+    // ---- voice prompts ----
+    private val fired = HashMap<Int, Int>()   // maneuver -> closest stage already spoken
+    private var finishSaid = false
+
+    /**
+     * Stages, largest distance first. Highway (> 50 mph): 2 mi, 1 mi, ~15 s before.
+     * City: 0.5 mi, 500 ft, final (~6 s before, at least 200 ft).
+     * If several stages are crossed at once, only the closest one is spoken.
+     */
+    fun prompt(k: Int, d: Double, v: Double): String? {
+        val hw = v > HIGHWAY_MPS
+        val lead = v * SPEECH_LEAD_S
+        val stages: List<Pair<Double, String>> = if (hw) listOf(
+            MI * 2 to "Через 2 мили",
+            MI to "Через милю",
+            max(v * 15, 300.0) to "Сейчас"
+        ) else listOf(
+            MI / 2 to "Через полмили",
+            500 * FT to "Через 500 футов",
+            max(v * 6, 200 * FT) to "Сейчас"
+        )
+        val done = fired[k] ?: -1                 // closest stage already handled
+        var hit = -1
+        for (i in stages.indices) if (d <= stages[i].first + lead) hit = i
+        if (hit <= done) return null
+        fired[k] = hit
+        // don't say "через 2 мили" when we're already much closer (e.g. route just loaded): wait for the next stage
+        if (hit < stages.size - 1 && d < stages[hit].first * 0.7) return null
+        return "${stages[hit].second}. ${steps[k].text}"
+    }
+
+    // ---- geometry ----
+    private fun project(pLat: Double, pLon: Double, i: Int): Pair<Double, Double> {
+        val k = cos(Math.toRadians(pLat)) * R
+        val ax = Math.toRadians(lon[i]) * k; val ay = Math.toRadians(lat[i]) * R
+        val bx = Math.toRadians(lon[i + 1]) * k; val by = Math.toRadians(lat[i + 1]) * R
+        val px = Math.toRadians(pLon) * k; val py = Math.toRadians(pLat) * R
+        val dx = bx - ax; val dy = by - ay
+        val l2 = dx * dx + dy * dy
+        val t = if (l2 == 0.0) 0.0 else (((px - ax) * dx + (py - ay) * dy) / l2).coerceIn(0.0, 1.0)
+        return Pair(hypot(px - (ax + t * dx), py - (ay + t * dy)), t)
+    }
+
+    companion object {
+        const val R = 6371000.0
+        const val MI = 1609.344
+        const val FT = 0.3048
+        const val HIGHWAY_MPS = 22.35     // 50 mph
+        const val SPEECH_LEAD_S = 3.0     // a phrase takes ~3 s to say
+        const val OFF_ROUTE_M = 250.0
+
+        fun dist(a1: Double, o1: Double, a2: Double, o2: Double): Double {
+            val dLat = Math.toRadians(a2 - a1); val dLon = Math.toRadians(o2 - o1)
+            val h = sin(dLat / 2).pow(2) + cos(Math.toRadians(a1)) * cos(Math.toRadians(a2)) * sin(dLon / 2).pow(2)
+            return 2 * R * asin(sqrt(h))
+        }
+
+        /** Parses the JSON that the "Пермит на карте" page copies. */
+        fun parse(json: String): Pair<String, List<Step>> {
+            val o = JSONObject(json.trim())
+            val title = listOf(o.optString("state"), o.optString("permit_no")).filter { it.isNotBlank() }.joinToString(" · ")
+            val arr = o.getJSONArray("steps")
+            val list = ArrayList<Step>()
+            for (i in 0 until arr.length()) {
+                val s = arr.getJSONObject(i)
+                if (!s.has("lat") || !s.has("lon")) continue
+                val via = ArrayList<Pair<Double, Double>>()
+                s.optJSONArray("via")?.let { va ->
+                    for (j in 0 until va.length()) { val p = va.getJSONArray(j); via += Pair(p.getDouble(0), p.getDouble(1)) }
+                }
+                list += Step(s.optString("road"), s.optString("text"), s.getDouble("lat"), s.getDouble("lon"), via)
+            }
+            return Pair(title, list)
+        }
+
+        fun fmtDist(m: Double): String = when {
+            m >= MI * 0.2 -> String.format("%.1f mi", m / MI)
+            else -> "${(m / FT / 10).roundToInt() * 10} ft"
+        }
+    }
+}
+
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PermitNav" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">#1A4FA0</item>
+        <item name="colorAccent">#FFCC00</item>
+        <item name="android:windowBackground">#121417</item>
+        <item name="android:statusBarColor">#24272B</item>
+    </style>
+</resources>
+
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="#121417">
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="16dp">
+
+        <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="PermitNav" android:textColor="#FFCC00" android:textSize="18sp" android:textStyle="bold" />
+
+        <!-- next maneuver: big distance + instruction -->
+        <TextView android:id="@+id/big" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:text="—" android:textColor="#FFFFFF"
+            android:textSize="64sp" android:textStyle="bold" />
+        <TextView android:id="@+id/next" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="Загрузи маршрут из «Пермит на карте»" android:textColor="#EEF0F2" android:textSize="24sp" />
+        <TextView android:id="@+id/info" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="6dp" android:textColor="#9AA2AB" android:textSize="16sp" />
+        <TextView android:id="@+id/said" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="6dp" android:textColor="#FFCC00" android:textSize="16sp" android:visibility="gone" />
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:orientation="horizontal">
+            <Button android:id="@+id/gps" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="56dp" android:text="Старт GPS" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_blue" android:layout_marginEnd="8dp" />
+            <Button android:id="@+id/stop" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="56dp" android:text="Стоп" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_dark" />
+        </LinearLayout>
+
+        <TextView android:id="@+id/mph" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:textColor="#EEF0F2" android:textSize="16sp" />
+        <SeekBar android:id="@+id/seek" android:layout_width="match_parent" android:layout_height="48dp"
+            android:max="10" android:progress="8" />
+        <Button android:id="@+id/sim" android:layout_width="match_parent" android:layout_height="52dp"
+            android:text="Симуляция поездки" android:textColor="#111111" android:background="@drawable/btn_yellow" />
+
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:text="Маршрут (JSON со страницы «Пермит на карте»)"
+            android:textColor="#9AA2AB" android:textSize="14sp" />
+        <EditText android:id="@+id/json" android:layout_width="match_parent" android:layout_height="120dp"
+            android:gravity="top" android:textColor="#EEF0F2" android:textSize="12sp"
+            android:background="#1C1F24" android:padding="8dp" android:inputType="textMultiLine" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:orientation="horizontal">
+            <Button android:id="@+id/paste" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="48dp" android:text="Вставить" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_dark" android:layout_marginEnd="8dp" />
+            <Button android:id="@+id/load" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="48dp" android:text="Загрузить" android:textColor="#FFFFFF"
+                android:background="@drawable/btn_dark" />
+        </LinearLayout>
+
+        <TextView android:id="@+id/steps" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="16dp" android:textColor="#C9CDD2" android:textSize="15sp" android:lineSpacingExtra="4dp" />
+
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="20dp" android:textColor="#5B6168" android:textSize="12sp"
+            android:text="Прототип. Координаты манёвров примерные — всегда сверяйся с пермитом и знаками." />
+    </LinearLayout>
+</ScrollView>
+
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"><solid android:color="#1A4FA0"/><corners android:radius="8dp"/></shape>
+
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"><solid android:color="#2D3239"/><corners android:radius="8dp"/></shape>
+
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android"><solid android:color="#FFCC00"/><corners android:radius="8dp"/></shape>
+
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:label="PermitNav"
+        android:icon="@android:drawable/ic_menu_directions"
+        android:theme="@style/Theme.PermitNav">
+
+        <activity android:name=".MainActivity" android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service android:name=".NavService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+    </application>
+</manifest>
+
+distributionBase=GRADLE_USER_HOME
+distributionPath=wrapper/dists
+distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+networkTimeout=10000
+validateDistributionUrl=true
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+
+#!/bin/sh
+
+#
+# Copyright © 2015-2021 the original authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+
+##############################################################################
+#
+#   Gradle start up script for POSIX generated by Gradle.
+#
+#   Important for running:
+#
+#   (1) You need a POSIX-compliant shell to run this script. If your /bin/sh is
+#       noncompliant, but you have some other compliant shell such as ksh or
+#       bash, then to run this script, type that shell name before the whole
+#       command line, like:
+#
+#           ksh Gradle
+#
+#       Busybox and similar reduced shells will NOT work, because this script
+#       requires all of these POSIX shell features:
+#         * functions;
+#         * expansions «$var», «${var}», «${var:-default}», «${var+SET}»,
+#           «${var#prefix}», «${var%suffix}», and «$( cmd )»;
+#         * compound commands having a testable exit status, especially «case»;
+#         * various built-in commands including «command», «set», and «ulimit».
+#
+#   Important for patching:
+#
+#   (2) This script targets any POSIX shell, so it avoids extensions provided
+#       by Bash, Ksh, etc; in particular arrays are avoided.
+#
+#       The "traditional" practice of packing multiple parameters into a
+#       space-separated string is a well documented source of bugs and security
+#       problems, so this is (mostly) avoided, by progressively accumulating
+#       options in "$@", and eventually passing that to Java.
+#
+#       Where the inherited environment variables (DEFAULT_JVM_OPTS, JAVA_OPTS,
+#       and GRADLE_OPTS) rely on word-splitting, this is performed explicitly;
+#       see the in-line comments for details.
+#
+#       There are tweaks for specific operating systems such as AIX, CygWin,
+#       Darwin, MinGW, and NonStop.
+#
+#   (3) This script is generated from the Groovy template
+#       https://github.com/gradle/gradle/blob/HEAD/platforms/jvm/plugins-application/src/main/resources/org/gradle/api/internal/plugins/unixStartScript.txt
+#       within the Gradle project.
+#
+#       You can find Gradle at https://github.com/gradle/gradle/.
+#
+##############################################################################
+
+# Attempt to set APP_HOME
+
+# Resolve links: $0 may be a link
+app_path=$0
+
+# Need this for daisy-chained symlinks.
+while
+    APP_HOME=${app_path%"${app_path##*/}"}  # leaves a trailing /; empty if no leading path
+    [ -h "$app_path" ]
+do
+    ls=$( ls -ld "$app_path" )
+    link=${ls#*' -> '}
+    case $link in             #(
+      /*)   app_path=$link ;; #(
+      *)    app_path=$APP_HOME$link ;;
+    esac
+done
+
+# This is normally unused
+# shellcheck disable=SC2034
+APP_BASE_NAME=${0##*/}
+# Discard cd standard output in case $CDPATH is set (https://github.com/gradle/gradle/issues/25036)
+APP_HOME=$( cd -P "${APP_HOME:-./}" > /dev/null && printf '%s\n' "$PWD" ) || exit
+
+# Use the maximum available, or set MAX_FD != -1 to use that value.
+MAX_FD=maximum
+
+warn () {
+    echo "$*"
+} >&2
+
+die () {
+    echo
+    echo "$*"
+    echo
+    exit 1
+} >&2
+
+# OS specific support (must be 'true' or 'false').
+cygwin=false
+msys=false
+darwin=false
+nonstop=false
+case "$( uname )" in                #(
+  CYGWIN* )         cygwin=true  ;; #(
+  Darwin* )         darwin=true  ;; #(
+  MSYS* | MINGW* )  msys=true    ;; #(
+  NONSTOP* )        nonstop=true ;;
+esac
+
+CLASSPATH="\\\"\\\""
+
+
+# Determine the Java command to use to start the JVM.
+if [ -n "$JAVA_HOME" ] ; then
+    if [ -x "$JAVA_HOME/jre/sh/java" ] ; then
+        # IBM's JDK on AIX uses strange locations for the executables
+        JAVACMD=$JAVA_HOME/jre/sh/java
+    else
+        JAVACMD=$JAVA_HOME/bin/java
+    fi
+    if [ ! -x "$JAVACMD" ] ; then
+        die "ERROR: JAVA_HOME is set to an invalid directory: $JAVA_HOME
+
+Please set the JAVA_HOME variable in your environment to match the
+location of your Java installation."
+    fi
+else
+    JAVACMD=java
+    if ! command -v java >/dev/null 2>&1
+    then
+        die "ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.
+
+Please set the JAVA_HOME variable in your environment to match the
+location of your Java installation."
+    fi
+fi
+
+# Increase the maximum file descriptors if we can.
+if ! "$cygwin" && ! "$darwin" && ! "$nonstop" ; then
+    case $MAX_FD in #(
+      max*)
+        # In POSIX sh, ulimit -H is undefined. That's why the result is checked to see if it worked.
+        # shellcheck disable=SC2039,SC3045
+        MAX_FD=$( ulimit -H -n ) ||
+            warn "Could not query maximum file descriptor limit"
+    esac
+    case $MAX_FD in  #(
+      '' | soft) :;; #(
+      *)
+        # In POSIX sh, ulimit -n is undefined. That's why the result is checked to see if it worked.
+        # shellcheck disable=SC2039,SC3045
+        ulimit -n "$MAX_FD" ||
+            warn "Could not set maximum file descriptor limit to $MAX_FD"
+    esac
+fi
+
+# Collect all arguments for the java command, stacking in reverse order:
+#   * args from the command line
+#   * the main class name
+#   * -classpath
+#   * -D...appname settings
+#   * --module-path (only if needed)
+#   * DEFAULT_JVM_OPTS, JAVA_OPTS, and GRADLE_OPTS environment variables.
+
+# For Cygwin or MSYS, switch paths to Windows format before running java
+if "$cygwin" || "$msys" ; then
+    APP_HOME=$( cygpath --path --mixed "$APP_HOME" )
+    CLASSPATH=$( cygpath --path --mixed "$CLASSPATH" )
+
+    JAVACMD=$( cygpath --unix "$JAVACMD" )
+
+    # Now convert the arguments - kludge to limit ourselves to /bin/sh
+    for arg do
+        if
+            case $arg in                                #(
+              -*)   false ;;                            # don't mess with options #(
+              /?*)  t=${arg#/} t=/${t%%/*}              # looks like a POSIX filepath
+                    [ -e "$t" ] ;;                      #(
+              *)    false ;;
+            esac
+        then
+            arg=$( cygpath --path --ignore --mixed "$arg" )
+        fi
+        # Roll the args list around exactly as many times as the number of
+        # args, so each arg winds up back in the position where it started, but
+        # possibly modified.
+        #
+        # NB: a `for` loop captures its iteration list before it begins, so
+        # changing the positional parameters here affects neither the number of
+        # iterations, nor the values presented in `arg`.
+        shift                   # remove old arg
+        set -- "$@" "$arg"      # push replacement arg
+    done
+fi
+
+
+# Add default JVM options here. You can also use JAVA_OPTS and GRADLE_OPTS to pass JVM options to this script.
+DEFAULT_JVM_OPTS='"-Xmx64m" "-Xms64m"'
+
+# Collect all arguments for the java command:
+#   * DEFAULT_JVM_OPTS, JAVA_OPTS, and optsEnvironmentVar are not allowed to contain shell fragments,
+#     and any embedded shellness will be escaped.
+#   * For example: A user cannot expect ${Hostname} to be expanded, as it is an environment variable and will be
+#     treated as '${Hostname}' itself on the command line.
+
+set -- \
+        "-Dorg.gradle.appname=$APP_BASE_NAME" \
+        -classpath "$CLASSPATH" \
+        -jar "$APP_HOME/gradle/wrapper/gradle-wrapper.jar" \
+        "$@"
+
+# Stop when "xargs" is not available.
+if ! command -v xargs >/dev/null 2>&1
+then
+    die "xargs is not available"
+fi
+
+# Use "xargs" to parse quoted args.
+#
+# With -n1 it outputs one arg per line, with the quotes and backslashes removed.
+#
+# In Bash we could simply go:
+#
+#   readarray ARGS < <( xargs -n1 <<<"$var" ) &&
+#   set -- "${ARGS[@]}" "$@"
+#
+# but POSIX shell has neither arrays nor command substitution, so instead we
+# post-process each arg (as a line of input to sed) to backslash-escape any
+# character that might be a shell metacharacter, then use eval to reverse
+# that process (while maintaining the separation between arguments), and wrap
+# the whole thing up as a single "set" statement.
+#
+# This will of course break if any of these variables contains a newline or
+# an unmatched quote.
+#
+
+eval "set -- $(
+        printf '%s\n' "$DEFAULT_JVM_OPTS $JAVA_OPTS $GRADLE_OPTS" |
+        xargs -n1 |
+        sed ' s~[^-[:alnum:]+,./:=@_]~\\&~g; ' |
+        tr '\n' ' '
+    )" '"$@"'
+
+exec "$JAVACMD" "$@"
+
+@rem
+@rem Copyright 2015 the original author or authors.
+@rem
+@rem Licensed under the Apache License, Version 2.0 (the "License");
+@rem you may not use this file except in compliance with the License.
+@rem You may obtain a copy of the License at
+@rem
+@rem      https://www.apache.org/licenses/LICENSE-2.0
+@rem
+@rem Unless required by applicable law or agreed to in writing, software
+@rem distributed under the License is distributed on an "AS IS" BASIS,
+@rem WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+@rem See the License for the specific language governing permissions and
+@rem limitations under the License.
+@rem
+@rem SPDX-License-Identifier: Apache-2.0
+@rem
+
+@if "%DEBUG%"=="" @echo off
+@rem ##########################################################################
+@rem
+@rem  Gradle startup script for Windows
+@rem
+@rem ##########################################################################
+
+@rem Set local scope for the variables with windows NT shell
+if "%OS%"=="Windows_NT" setlocal
+
+set DIRNAME=%~dp0
+if "%DIRNAME%"=="" set DIRNAME=.
+@rem This is normally unused
+set APP_BASE_NAME=%~n0
+set APP_HOME=%DIRNAME%
+
+@rem Resolve any "." and ".." in APP_HOME to make it shorter.
+for %%i in ("%APP_HOME%") do set APP_HOME=%%~fi
+
+@rem Add default JVM options here. You can also use JAVA_OPTS and GRADLE_OPTS to pass JVM options to this script.
+set DEFAULT_JVM_OPTS="-Xmx64m" "-Xms64m"
+
+@rem Find java.exe
+if defined JAVA_HOME goto findJavaFromJavaHome
+
+set JAVA_EXE=java.exe
+%JAVA_EXE% -version >NUL 2>&1
+if %ERRORLEVEL% equ 0 goto execute
+
+echo. 1>&2
+echo ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH. 1>&2
+echo. 1>&2
+echo Please set the JAVA_HOME variable in your environment to match the 1>&2
+echo location of your Java installation. 1>&2
+
+goto fail
+
+:findJavaFromJavaHome
+set JAVA_HOME=%JAVA_HOME:"=%
+set JAVA_EXE=%JAVA_HOME%/bin/java.exe
+
+if exist "%JAVA_EXE%" goto execute
+
+echo. 1>&2
+echo ERROR: JAVA_HOME is set to an invalid directory: %JAVA_HOME% 1>&2
+echo. 1>&2
+echo Please set the JAVA_HOME variable in your environment to match the 1>&2
+echo location of your Java installation. 1>&2
+
+goto fail
+
+:execute
+@rem Setup the command line
+
+set CLASSPATH=
+
+
+@rem Execute Gradle
+"%JAVA_EXE%" %DEFAULT_JVM_OPTS% %JAVA_OPTS% %GRADLE_OPTS% "-Dorg.gradle.appname=%APP_BASE_NAME%" -classpath "%CLASSPATH%" -jar "%APP_HOME%\gradle\wrapper\gradle-wrapper.jar" %*
+
+:end
+@rem End local scope for the variables with windows NT shell
+if %ERRORLEVEL% equ 0 goto mainEnd
+
+:fail
+rem Set variable GRADLE_EXIT_CONSOLE if you need the _script_ return code instead of
+rem the _cmd.exe /c_ return code!
+set EXIT_CODE=%ERRORLEVEL%
+if %EXIT_CODE% equ 0 set EXIT_CODE=1
+if not ""=="%GRADLE_EXIT_CONSOLE%" exit %EXIT_CODE%
+exit /b %EXIT_CODE%
+
+:mainEnd
+if "%OS%"=="Windows_NT" endlocal
+
+:omega
+
+# PermitNav — голосовое ведение по маршруту пермита (прототип 0.1)
+
+## Как собрать
+1. Распакуй архив и открой папку `PermitNav` в Android Studio (File → Open).
+2. Дождись Gradle Sync (скачает Gradle 8.7 и плагины).
+3. Подключи телефон (USB-отладка) и нажми Run, либо Build → Build APK(s).
+
+minSdk 26 (Android 8), targetSdk 34. Внешних SDK и ключей нет.
+
+## Как пользоваться
+1. На странице «Пермит на карте» загрузи PDF, нажми «Показать на карте», потом «Скопировать для PermitNav».
+2. В приложении нажми «Вставить»: маршрут сохранится.
+3. «Симуляция поездки»: точка едет по маршруту со скоростью с ползунка, и можно послушать подсказки, не садясь за руль.
+4. «Старт GPS»: реальное ведение. Работает с выключенным экраном (уведомление в шторке).
+
+## Когда звучат подсказки
+- Трасса (> 50 mph): за 2 мили, за 1 милю, примерно за 15 секунд.
+- Город: за 0,5 мили, за 500 футов, примерно за 6 секунд (не меньше 200 футов).
+- К каждому порогу добавляется 3 секунды на саму фразу.
+- Если отклонился от линии маршрута больше чем на 250 м пять фиксов подряд: «Вы ушли с маршрута пермита».
+
+## Файлы
+- `NavEngine.kt` — геометрия маршрута, привязка GPS к линии, решения о подсказках. Без Android-кода, легко тестировать.
+- `NavService.kt` — foreground-сервис: GPS, голос (TextToSpeech), симуляция, уведомление.
+- `MainActivity.kt` — экран.
+
+## Ограничения прототипа
+- Координаты манёвров примерные (их ставит Claude по тексту пермита), линия между точками прямая. Следующий шаг — привязка к дорогам OpenStreetMap (Valhalla/OSRM) и точки начала съездов (`motorway_junction`).
+- Нет карты на экране.
+- Голос русский, если в телефоне установлен русский TTS; иначе английский.
+
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "PermitNav"
+include(":app")
